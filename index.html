@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>주행 기록</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="주행 기록">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>주행 기록</h1>
+    <div id="chips">
+      <span class="chip" id="chipGps">GPS —</span>
+      <span class="chip" id="chipMot">모션 —</span>
+      <span class="chip" id="chipSave">저장 —</span>
+      <span class="chip" id="chipWake">화면 —</span>
+    </div>
+  </header>
+
+  <section id="laps" aria-label="랩타임">
+    <div class="label"><span id="lapNowLabel">이번 랩</span><span id="gateState">결승선 없음</span></div>
+    <div id="lapNow" class="big">--.--</div>
+    <div class="two">
+      <div><div class="label">지난 랩</div><div id="lapLast" class="mid">--.--</div></div>
+      <div><div class="label">최고 랩</div><div id="lapBest" class="mid best">--.--</div></div>
+    </div>
+    <div class="label" id="lapCount">랩 0</div>
+  </section>
+
+  <section id="controls">
+    <button id="btnStart" class="btn start">기록 시작</button>
+    <button id="holdStop" class="btn stop" hidden><span class="fill"></span><span class="txt">정지 — 1.5초 길게 누르기</span></button>
+    <button id="btnGate" class="btn gate" disabled>지금 위치를 결승선으로</button>
+    <button id="btnBase" class="btn sub">출발 전 기준 자세 (3초 정지)</button>
+  </section>
+
+  <p id="msg" aria-live="polite"></p>
+
+  <ul id="warnings" aria-live="polite"></ul>
+
+  <section id="stats">
+    <div><span class="k">속도</span><span class="v" id="sSpeed">—</span></div>
+    <div><span class="k">GPS 정확도</span><span class="v" id="sAcc">—</span></div>
+    <div><span class="k">GPS 빈도</span><span class="v" id="sGpsHz">—</span></div>
+    <div><span class="k">모션 빈도</span><span class="v" id="sMotHz">—</span></div>
+    <div><span class="k">기록 시간</span><span class="v" id="sElapsed">—</span></div>
+    <div><span class="k">저장된 행</span><span class="v" id="sRows">—</span></div>
+  </section>
+
+  <section id="baseline" class="card">
+    <h2>기준 자세</h2>
+    <div id="baseText">아직 기록 없음</div>
+  </section>
+
+  <details id="settings" class="card">
+    <summary>설정</summary>
+    <label>결승선 폭 (m)<input id="setWidth" type="number" inputmode="decimal" min="2" max="200" step="1"></label>
+    <label>최소 랩타임 (초) — 이보다 짧은 재통과는 무시<input id="setMinLap" type="number" inputmode="decimal" min="1" max="600" step="1"></label>
+    <label>최소 통과 속도 (m/s)<input id="setMinSpeed" type="number" inputmode="decimal" min="0" max="30" step="0.5"></label>
+    <label>랩 계산에서 제외할 GPS 정확도 (m 초과)<input id="setMaxAcc" type="number" inputmode="decimal" min="3" max="200" step="1"></label>
+    <p class="hint">기록 중에는 바꿔도 다음 시작부터 적용됩니다. 기록된 GPS 점은 이 값과 상관없이 모두 저장됩니다.</p>
+  </details>
+
+  <section id="sessionsBox" class="card">
+    <h2>저장된 기록</h2>
+    <ul id="sessions"></ul>
+  </section>
+
+  <footer>주행 기록 <span id="ver"></span> · 위치·센서 기록은 이 휴대폰 밖으로 나가지 않습니다</footer>
+</main>
+<script src="lap.js"></script>
+<script src="store.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
