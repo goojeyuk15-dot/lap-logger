@@ -16,6 +16,7 @@
 </head>
 <body>
 <main>
+  <div id="updateBar" hidden><span>새 버전이 있습니다.</span><button id="btnUpdate" type="button">새로고침</button></div>
   <header>
     <h1>주행 기록</h1>
     <div id="chips">
@@ -36,6 +37,15 @@
     <div class="label" id="lapCount">랩 0</div>
   </section>
 
+  <section id="infoCard" class="card">
+    <h2>이번 기록 정보 <span class="hint2">(비워도 시작됨)</span></h2>
+    <div class="two">
+      <label>장소<input id="infoPlace" type="text" maxlength="40" autocomplete="off" placeholder="예: 운동장"></label>
+      <label>드라이버<input id="infoDriver" type="text" maxlength="40" autocomplete="off" placeholder="예: 김OO"></label>
+    </div>
+    <label>메모<input id="infoMemo" type="text" maxlength="120" autocomplete="off" placeholder="예: 타이어 압력 1.2, 맑음"></label>
+  </section>
+
   <section id="controls">
     <button id="btnStart" class="btn start">기록 시작</button>
     <button id="holdStop" class="btn stop" hidden><span class="fill"></span><span class="txt">정지 — 1.5초 길게 누르기</span></button>
@@ -46,6 +56,7 @@
   <p id="msg" aria-live="polite"></p>
 
   <ul id="warnings" aria-live="polite"></ul>
+  <p id="homeHint" class="hint" hidden>홈 화면 아이콘으로 여세요 (Safari 공유 → 홈 화면에 추가). 브라우저 탭보다 센서가 덜 끊깁니다.</p>
 
   <section id="stats">
     <div><span class="k">속도</span><span class="v" id="sSpeed">—</span></div>
@@ -78,7 +89,9 @@
   <footer>주행 기록 <span id="ver"></span> · 위치·센서 기록은 이 휴대폰 밖으로 나가지 않습니다</footer>
 </main>
 <script src="lap.js"></script>
+<script src="zip.js"></script>
 <script src="store.js"></script>
+<script src="export.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

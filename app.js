@@ -1,12 +1,13 @@
 /* app.js — 주행 기록 화면과 기록 흐름 */
 (() => {
   'use strict';
-  const VERSION = '0.1.0';
+  const VERSION = '0.2.0';
   const $ = id => document.getElementById(id);
 
-  const SET_KEY = 'tl.settings', BASE_KEY = 'tl.baseline';
+  const SET_KEY = 'tl.settings', BASE_KEY = 'tl.baseline', INFO_KEY = 'tl.info';
+  const STALE_MS = 5000;     // 받은 시각보다 이만큼 넘게 오래된 GPS 위치는 캐시로 본다
   const DEF_SET = { width: 30, minLapSec: 10, minSpeed: 2, maxAcc: 30 };
-  const GPS_COLS = 9, MOT_COLS = 12;
+  const GPS_COLS = 10, MOT_COLS = 12;   // GPS 10열: 마지막은 '오래된 캐시' 표시(0/1). v0.1 기록은 9열
   const GAP_MS = { gps: 3000, motion: 500 };      // 이보다 오래 샘플이 없으면 "끊긴 구간"
   const FLUSH_MS = 1000;
   const HOLD_MS = 1500;
@@ -50,16 +51,29 @@
     }
   }
 
+  // ---------- 기록 정보(장소·드라이버·메모) ----------
+  function loadInfo() { try { return JSON.parse(localStorage.getItem(INFO_KEY) || '{}'); } catch (e) { return {}; } }
+  function bindInfo() {
+    const i = loadInfo();
+    $('infoPlace').value = i.place || ''; $('infoDriver').value = i.driver || '';
+    const save = () => { try { localStorage.setItem(INFO_KEY, JSON.stringify({ place: $('infoPlace').value.trim(), driver: $('infoDriver').value.trim() })); } catch (e) { /* 이번 실행에서만 */ } };
+    $('infoPlace').addEventListener('change', save); $('infoDriver').addEventListener('change', save);
+  }
+  function readInfo() { return { place: $('infoPlace').value.trim(), driver: $('infoDriver').value.trim(), memo: $('infoMemo').value.trim() }; }
+
   // ---------- 경고 ----------
   const warns = new Map();   // key -> {text, amber}
-  function warn(key, text, amber) { warns.set(key, { text, amber: !!amber }); drawWarns(); }
+  function warn(key, text, amber) { const o = warns.get(key); if (o && o.text === text && o.amber === !!amber) return; warns.set(key, { text, amber: !!amber }); drawWarns(); }
   function unwarn(key) { if (warns.delete(key)) drawWarns(); }
   function drawWarns() {
     const ul = $('warnings');
     ul.textContent = '';
     for (const w of warns.values()) { const li = document.createElement('li'); li.textContent = w.text; if (w.amber) li.className = 'amber'; ul.appendChild(li); }
   }
-  function say(text) { $('msg').textContent = text || ''; }
+  function say(text) { txt('msg', text || ''); }
+  // 값이 같으면 DOM을 건드리지 않는다(화면 갱신이 센서 처리를 방해하지 않게)
+  function txt(id, v) { const el = $(id); if (el._v !== v) { el._v = v; el.textContent = v; } }
+  function cls(id, v) { const el = $(id); if (el._c !== v) { el._c = v; el.className = v; } }
 
   // ---------- 기록 상태 ----------
   let S = null;            // 진행 중(또는 방금 끝난) 세션
@@ -95,7 +109,7 @@
   // ---------- 시작 ----------
   async function startRecording() {
     if (S && S.rec) return;
-    say(''); unwarn('perm');
+    say(''); unwarn('perm'); unwarn('ratio'); unwarn('gpsstale');
 
     // 1) 동작 센서 권한. 사용자가 누른 직후 첫 await 여야 한다(iOS 규칙).
     let motionPerm = 'not_required';
@@ -113,7 +127,7 @@
     const now = new Date();
     const perf0 = performance.now();
     const meta = {
-      id: sessionId(now), app_version: VERSION, status: 'recording',
+      id: sessionId(now), app_version: VERSION, status: 'recording', info: readInfo(), stale_gps_ms: STALE_MS,
       start_iso: now.toISOString(), start_epoch_ms: now.getTime(), tz_offset_min: now.getTimezoneOffset() * -1,
       time_origin_ms: performance.timeOrigin, start_perf_ms: +perf0.toFixed(3),
       device: deviceInfo(), motion_permission: motionPerm,
@@ -132,7 +146,10 @@
       lastGps: null, lastMot: null, lastFix: null, gpsTimes: [], motCountWin: 0, motWinStart: perf0, motHz: 0,
       wake: null, tracker: Lap.createTracker({ width: settings.width, minLapMs: settings.minLapSec * 1000, minSpeed: settings.minSpeed, maxAcc: settings.maxAcc }),
       lapStartPerf: null, lastSaveOk: null, lastFlushMs: 0, maxFlushMs: 0, aborted: false,
+      staleRun: 0, staleCount: 0, clockOffsetAssumed: false, lastTickPerf: perf0, lastTickWall: Date.now(),
     };
+    try { localStorage.setItem(INFO_KEY, JSON.stringify({ place: meta.info.place, driver: meta.info.driver })); } catch (e) { /* 저장 불가 */ }
+    $('infoMemo').value = '';
     pending = [];
     if (S.meta.baseline) S.meta.baseline_age_s = Math.round((now.getTime() - S.meta.baseline.epoch_ms) / 1000);
 
@@ -171,11 +188,22 @@
     gapCheck('gps', S.lastGps, tr);
     S.lastGps = tr;
     const c = pos.coords;
+    // 오래된 위치(캐시) 판정: 받은 시각보다 5초 넘게 이전. 연달아 3번 넘으면 휴대폰 시계가 어긋난 것으로 보고 더는 캐시로 치지 않는다.
+    const age = (performance.timeOrigin + tr) - pos.timestamp;
+    let stale = !S.clockOffsetAssumed && age > STALE_MS;
+    if (stale) { S.staleRun++; if (S.staleRun >= 3) { S.clockOffsetAssumed = true; stale = false; addEvent('gps_clock_offset_assumed', { age_ms: Math.round(age) }); } } else S.staleRun = 0;
     const b = S.gps, o = b.row(), A = b.a;
     A[o] = tr; A[o + 1] = nz(pos.timestamp); A[o + 2] = nz(c.latitude); A[o + 3] = nz(c.longitude); A[o + 4] = nz(c.accuracy);
-    A[o + 5] = nz(c.speed); A[o + 6] = nz(c.heading); A[o + 7] = nz(c.altitude); A[o + 8] = nz(c.altitudeAccuracy);
+    A[o + 5] = nz(c.speed); A[o + 6] = nz(c.heading); A[o + 7] = nz(c.altitude); A[o + 8] = nz(c.altitudeAccuracy); A[o + 9] = stale ? 1 : 0;
     S.counts.gps++;
     S.gpsTimes.push(tr); if (S.gpsTimes.length > 8) S.gpsTimes.shift();
+    if (stale) {
+      S.staleCount++;
+      if (S.staleCount === 1) addEvent('gps_stale_cache', { age_ms: Math.round(age) });
+      warn('gpsstale', '받은 GPS 위치가 ' + Math.round(age / 1000) + '초 전 값(저장된 위치)입니다. 표시만 하고 랩 계산·결승선에는 쓰지 않습니다.', true);
+      return;
+    }
+    unwarn('gpsstale');
     const fix = { t: pos.timestamp, lat: c.latitude, lon: c.longitude, acc: c.accuracy, speed: c.speed, heading: c.heading, tr };
     S.lastFix = fix;
     unwarn('gpserr'); unwarn('gps');
@@ -210,6 +238,7 @@
   // ---------- 화면 꺼짐 방지 ----------
   async function requestWake() {
     if (!S || !S.rec) return;
+    if (S.meta.wake_lock === 'unsupported') return;
     if (!('wakeLock' in navigator) || !navigator.wakeLock.request) {
       S.meta.wake_lock = 'unsupported';
       warn('wake', '이 기기는 화면 꺼짐 방지를 지원하지 않습니다. 설정 → 디스플레이 및 밝기 → 자동 잠금을 "안 함"으로 바꾸세요.');
@@ -248,8 +277,8 @@
     const s = S;
     if (!s) return;
     const g = s.gps.take(), m = s.mot.take();
-    if (g.length) pending.push({ sid: s.id, kind: 'gps', seq: s.seq.gps++, data: g });
-    if (m.length) pending.push({ sid: s.id, kind: 'motion', seq: s.seq.motion++, data: m });
+    if (g.length) pending.push({ sid: s.id, kind: 'gps', seq: s.seq.gps++, cols: GPS_COLS, data: g });
+    if (m.length) pending.push({ sid: s.id, kind: 'motion', seq: s.seq.motion++, cols: MOT_COLS, data: m });
     const meta = s.meta, st = s.tracker.state();
     let g2 = s.stored.gps, m2 = s.stored.motion;
     for (const c of pending) { if (c.kind === 'gps') g2 += c.data.length / GPS_COLS; else m2 += c.data.length / MOT_COLS; }
@@ -259,6 +288,7 @@
     if (meta.gate) meta.gate_history = (meta.gate_history || []).filter(x => x.no !== meta.gate.no).concat([meta.gate]);
     meta.last_saved_epoch_ms = Date.now();
     meta.tracker_stats = st.stats;
+    meta.gps_stale_rows = s.staleCount;
     const t0 = performance.now();
     try {
       await Store.save(meta, pending);
@@ -290,7 +320,8 @@
     S.meta.duration_s = +((performance.now() - S.perf0) / 1000).toFixed(3);
     S.meta.motion_hz_mean = S.meta.duration_s > 0 ? +(S.counts.motion / S.meta.duration_s).toFixed(2) : null;
     S.meta.gps_hz_mean = S.meta.duration_s > 0 ? +(S.counts.gps / S.meta.duration_s).toFixed(3) : null;
-    unwarn('motion'); unwarn('gps'); unwarn('wake');
+    unwarn('motion'); unwarn('gps'); unwarn('wake'); unwarn('gpsstale');
+    gapReport();
     await flush();
     if (pending.length) { await flush(); }
     say(pending.length ? '저장에 실패한 구간이 있습니다. 앱을 닫지 마세요.' : '저장했습니다. 아래 "저장된 기록"에서 내보내세요.');
@@ -298,11 +329,30 @@
     refreshSessions();
   }
 
+  // 정지했을 때 모션이 5% 넘게 끊겼으면 알리고, 앱(JS 타이머) 자체가 멈춘 구간과 겹쳤는지도 알려 준다
+  function gapReport() {
+    const m = S.meta, dur = m.duration_s || 0;
+    const ev = m.events || [];
+    const gaps = ev.filter(e => e.type === 'gap' && e.stream === 'motion');
+    const stalls = ev.filter(e => e.type === 'timer_stall').map(e => [e.perf_ms - e.stall_ms, e.perf_ms]);
+    const total = gaps.reduce((a, g) => a + g.duration_ms, 0) / 1000;
+    let inStall = 0;
+    for (const g of gaps) for (const x of stalls) inStall += Math.max(0, Math.min(g.end_perf_ms, x[1]) - Math.max(g.start_perf_ms, x[0]));
+    inStall /= 1000;
+    const stallTotal = stalls.reduce((a, x) => a + (x[1] - x[0]), 0) / 1000;
+    m.live_summary = { motion_gap_s: +total.toFixed(2), motion_gap_ratio: dur > 0 ? +(total / dur).toFixed(4) : null, timer_stall_s: +stallTotal.toFixed(2), motion_gap_inside_timer_stall_s: +inStall.toFixed(2) };
+    if (dur > 0 && total / dur > 0.05) {
+      const why = inStall > total * 0.5 ? '대부분 앱 화면 자체가 멈춘 구간과 겹칩니다(휴대폰이 앱을 느리게 돌림).'
+        : stallTotal < 1 ? '앱 화면은 멈추지 않았습니다. 센서 이벤트만 끊긴 것(iOS/브라우저 쪽)으로 보입니다.' : '앱 화면 멈춤과 일부만 겹칩니다.';
+      warn('ratio', '모션 센서가 전체의 ' + (total / dur * 100).toFixed(0) + '%(' + total.toFixed(1) + '초) 끊겼습니다. ' + why + (m.device && m.device.standalone ? '' : ' 홈 화면 아이콘으로 열면 나아질 수 있습니다.'), true);
+    }
+  }
+
   // ---------- 결승선 ----------
   function setGate() {
     if (!S || !S.rec) return;
     const f = S.lastFix;
-    if (!f) { say('아직 GPS 위치를 못 받았습니다. 잠시 기다린 뒤 다시 누르세요.'); return; }
+    if (!f) { say('아직 믿을 만한 새 GPS 위치를 못 받았습니다(오래된 위치는 쓰지 않습니다). 잠시 기다린 뒤 다시 누르세요.'); return; }
     if (f.acc > S.tracker.config.maxAcc) { say('GPS 정확도가 ' + Math.round(f.acc) + ' m라 결승선으로 쓰기엔 나쁩니다. 신호가 좋아지면 다시 누르세요.'); return; }
     S.tracker.setGate(f.lat, f.lon, f.acc, f.t, { t: f.t, lat: f.lat, lon: f.lon, acc: f.acc });
     S.lapStartPerf = null;
@@ -371,7 +421,7 @@
 
   // ---------- 화면 갱신 ----------
   function drawChips() {
-    const set = (id, text, cls) => { const el = $(id); el.textContent = text; el.className = 'chip ' + (cls || ''); };
+    const set = (id, text, c) => { txt(id, text); cls(id, 'chip ' + (c || '')); };
     if (!S || !S.rec) {
       set('chipGps', 'GPS 대기'); set('chipMot', '모션 대기'); set('chipSave', S && S.lastSaveOk ? '저장됨' : '저장 —', S && S.lastSaveOk ? 'ok' : ''); set('chipWake', '화면 —');
       return;
@@ -380,7 +430,8 @@
     const gAge = S.lastGps == null ? Infinity : now - S.lastGps;
     const mAge = S.lastMot == null ? Infinity : now - S.lastMot;
     const acc = S.lastFix ? S.lastFix.acc : null;
-    set('chipGps', gAge === Infinity ? 'GPS 찾는 중' : (gAge > GAP_MS.gps ? 'GPS 끊김' : 'GPS ±' + Math.round(acc) + 'm'), gAge === Infinity ? 'warn' : (gAge > GAP_MS.gps ? 'bad' : (acc <= 10 ? 'ok' : 'warn')));
+    if (gAge !== Infinity && S.lastFix == null) set('chipGps', 'GPS 캐시값', 'warn');
+    else set('chipGps', gAge === Infinity ? 'GPS 찾는 중' : (gAge > GAP_MS.gps ? 'GPS 끊김' : 'GPS ±' + Math.round(acc) + 'm'), gAge === Infinity ? 'warn' : (gAge > GAP_MS.gps ? 'bad' : (acc <= 10 ? 'ok' : 'warn')));
     set('chipMot', mAge === Infinity ? '모션 없음' : (mAge > 1500 ? '모션 끊김' : '모션 ' + S.motHz.toFixed(0) + 'Hz'), mAge === Infinity || mAge > 1500 ? 'bad' : 'ok');
     set('chipSave', S.lastSaveOk && now - S.lastSaveOk < 4000 ? '저장 정상' : '저장 지연', S.lastSaveOk && now - S.lastSaveOk < 4000 ? 'ok' : 'bad');
     set('chipWake', S.wake ? '화면 유지' : '화면 꺼짐!', S.wake ? 'ok' : 'bad');
@@ -388,7 +439,11 @@
 
   function tick() {
     if (!S || !S.rec) return;
-    const now = performance.now();
+    const now = performance.now(), wall = Date.now();
+    if (now - S.lastTickPerf > 1000) {    // 200 ms 타이머가 1초 넘게 밀림 = 앱 화면(자바스크립트) 자체가 멈췄었다
+      addEvent('timer_stall', { stall_ms: Math.round(now - S.lastTickPerf), wall_ms: wall - S.lastTickWall, visibility: document.visibilityState, has_focus: document.hasFocus ? document.hasFocus() : null });
+    }
+    S.lastTickPerf = now; S.lastTickWall = wall;
     if (now - S.motWinStart >= 1000) { S.motHz = S.motCountWin / ((now - S.motWinStart) / 1000); S.motCountWin = 0; S.motWinStart = now; }
     if (S.lastGps != null && now - S.lastGps > GAP_MS.gps + 2000) warn('gps', 'GPS 위치가 ' + Math.round((now - S.lastGps) / 1000) + '초째 안 들어옵니다.');
     if (S.lastMot == null && now - S.perf0 > 3000) warn('motion', '동작 센서 값이 들어오지 않습니다. 권한과 기기를 확인하세요.');
@@ -403,89 +458,110 @@
     if (!S) return;
     const now = performance.now();
     const st = S.tracker.state();
-    $('sElapsed').textContent = fmtClock(rec ? now - S.perf0 : (S.meta.duration_s || 0) * 1000);
-    $('sRows').textContent = (S.stored.gps) + ' / ' + (S.stored.motion);
+    txt('sElapsed', fmtClock(rec ? now - S.perf0 : (S.meta.duration_s || 0) * 1000));
+    txt('sRows', S.stored.gps + ' / ' + S.stored.motion);
     const f = S.lastFix;
-    $('sSpeed').textContent = rec && S.lastGps != null && now - S.lastGps > GAP_MS.gps ? '—' : f && f.speed != null && f.speed >= 0 ? (f.speed * 3.6).toFixed(0) + ' km/h' : '—';
-    $('sAcc').textContent = f ? '±' + Math.round(f.acc) + ' m' : '—';
-    $('sMotHz').textContent = rec ? S.motHz.toFixed(1) + ' Hz' : '—';
+    txt('sSpeed', rec && S.lastGps != null && now - S.lastGps > GAP_MS.gps ? '—' : f && f.speed != null && f.speed >= 0 ? (f.speed * 3.6).toFixed(0) + ' km/h' : '—');
+    txt('sAcc', f ? '±' + Math.round(f.acc) + ' m' : '—');
+    txt('sMotHz', rec ? S.motHz.toFixed(1) + ' Hz' : '—');
     const gt = S.gpsTimes;
-    $('sGpsHz').textContent = rec && gt.length > 1 ? ((gt.length - 1) / ((gt[gt.length - 1] - gt[0]) / 1000)).toFixed(2) + ' Hz' : '—';
-    // 이번 랩 시계
-    if (rec && st.gate && st.gate.nx != null && S.lapStartPerf != null) $('lapNow').textContent = Lap.formatLap(now - S.lapStartPerf);
-    else $('lapNow').textContent = '--.--';
-    $('lapLast').textContent = Lap.formatLap(st.last ? st.last.ms : null);
-    $('lapBest').textContent = Lap.formatLap(st.best ? st.best.ms : null);
+    txt('sGpsHz', rec && gt.length > 1 ? ((gt.length - 1) / ((gt[gt.length - 1] - gt[0]) / 1000)).toFixed(2) + ' Hz' : '—');
+    txt('lapNow', rec && st.gate && st.gate.nx != null && S.lapStartPerf != null ? Lap.formatLap(now - S.lapStartPerf) : '--.--');
+    txt('lapLast', Lap.formatLap(st.last ? st.last.ms : null));
+    txt('lapBest', Lap.formatLap(st.best ? st.best.ms : null));
     const mine = st.gate ? st.laps.filter(l => l.gate_no === st.gate.no).length : 0;
-    $('lapCount').textContent = '랩 ' + mine + (st.last ? ' · 지난 ' + st.last.n + '번' : '');
-    $('gateState').textContent = !st.gate ? '결승선 없음' : (st.gate.nx == null ? '첫 통과 대기' : '결승선 ' + Math.round(st.gate.bearing_deg) + '° 방향');
+    txt('lapCount', '랩 ' + mine + (st.last ? ' · 지난 ' + st.last.n + '번' : ''));
+    txt('gateState', !st.gate ? '결승선 없음' : (st.gate.nx == null ? '첫 통과 대기' : '결승선 ' + Math.round(st.gate.bearing_deg) + '° 방향'));
   }
 
   function renderAll() {
     const rec = !!(S && S.rec);
-    $('btnStart').hidden = rec; $('holdStop').hidden = !rec;
+    $('btnStart').hidden = rec; $('holdStop').hidden = !rec; $('infoCard').hidden = rec;
     $('btnGate').disabled = !rec; $('btnBase').disabled = rec;
     $('lapNowLabel').textContent = '이번 랩';
     renderBaseline();
+    showUpdate();
     renderLive();
   }
 
   // ---------- 저장된 기록 목록 · 내보내기 ----------
-  const prepared = new Map();   // id -> {files:[File]}
+  const prepared = new Map();   // id -> {b, zip}
+  const el = (tag, cn, text) => { const e = document.createElement(tag); if (cn) e.className = cn; if (text != null) e.textContent = text; return e; };
+
   async function refreshSessions() {
-    const list = await Store.listSessions();
+    const list = (await Store.listSessions()).sort((a, b) => (b.start_epoch_ms || 0) - (a.start_epoch_ms || 0));
     const ul = $('sessions');
     ul.textContent = '';
-    if (!list.length) { const li = document.createElement('li'); li.className = 'empty'; li.textContent = '저장된 기록이 없습니다.'; ul.appendChild(li); return; }
-    for (const m of list) ul.appendChild(sessionRow(m));
+    if (!list.length) { ul.appendChild(el('li', 'empty', '저장된 기록이 없습니다.')); return; }
+    let day = null;
+    for (const m of list) {
+      const l = Exporter.startLocal(m), d = Exporter.dateStr(l);
+      if (d !== day) { day = d; ul.appendChild(el('li', 'day', d + ' (' + ['일', '월', '화', '수', '목', '금', '토'][l.wd] + ')')); }
+      ul.appendChild(sessionRow(m));
+    }
   }
   function sessionRow(m) {
-    const li = document.createElement('li');
-    const live = S && S.rec && S.id === m.id;
-    const t = document.createElement('div'); t.className = 't'; t.textContent = m.id;
-    if (live) { const b = document.createElement('span'); b.className = 'badge'; b.textContent = '기록 중'; t.appendChild(b); }
-    else if (m.status === 'recording') { const b = document.createElement('span'); b.className = 'badge'; b.textContent = '중간에 끊김'; t.appendChild(b); }
-    const laps = (m.laps || []).filter(l => !m.gate || l.gate_no === m.gate.no);
-    const d = document.createElement('div'); d.className = 'd';
-    d.textContent = 'GPS ' + (m.counts ? m.counts.gps : 0) + '행 · 모션 ' + (m.counts ? m.counts.motion : 0) + '행 · 랩 ' + laps.length
-      + (m.duration_s ? ' · ' + fmtClock(m.duration_s * 1000) : '');
+    const li = el('li', 'sess');
+    const live = !!(S && S.rec && S.id === m.id);
+    const i = Exporter.info(m), l = Exporter.startLocal(m);
+    const t = el('div', 't', Exporter.timeStr(l, ':') + (i.place ? ' · ' + i.place : '') + (i.driver ? ' · ' + i.driver : ''));
+    if (live) t.appendChild(el('span', 'badge', '기록 중'));
+    else if (m.status === 'recording' || m.status === 'interrupted') t.appendChild(el('span', 'badge', '중간에 끊김'));
+    const best = Exporter.bestLap(m), laps = Exporter.lapsOf(m);
+    const d = el('div', 'd', '길이 ' + Exporter.fmtDur(Exporter.durationS(m)) + ' · 랩 ' + laps.length + (best ? ' · 최고 ' + Exporter.fmtLap(best.ms) : '')
+      + ' · GPS ' + (m.counts ? m.counts.gps : 0) + '행 · 모션 ' + (m.counts ? m.counts.motion : 0) + '행');
     li.append(t, d);
-    const row = document.createElement('div'); row.className = 'row';
+    if (i.memo) li.appendChild(el('div', 'd memo', '메모: ' + i.memo));
+    const row = el('div', 'row');
     if (!live) {
-      const ex = document.createElement('button'); ex.textContent = '내보내기';
-      ex.addEventListener('click', () => prepareExport(m.id, li, row));
-      const del = document.createElement('button'); del.className = 'del'; del.textContent = '삭제';
+      const ex = el('button', '', '내보내기'); ex.addEventListener('click', () => prepareExport(m.id, row));
+      const ed = el('button', 'sub', '정보 수정'); ed.addEventListener('click', () => editInfo(m, li, row));
+      const del = el('button', 'del', '삭제');
       del.addEventListener('click', async () => {
-        if (!confirm(m.id + ' 기록을 지울까요? 되돌릴 수 없습니다.')) return;
+        if (!confirm(Exporter.exportName(m) + ' 기록을 지울까요? 되돌릴 수 없습니다.')) return;
         await Store.deleteSession(m.id); prepared.delete(m.id); refreshSessions();
       });
-      row.append(ex, del);
+      row.append(ex, ed, del);
     }
     li.appendChild(row);
     return li;
   }
 
-  async function prepareExport(id, li, row) {
-    row.textContent = '파일 만드는 중…';
-    let files;
-    try { files = await buildFiles(id); } catch (e) { row.textContent = '내보내기 실패: ' + (e && e.message || e); return; }
-    prepared.set(id, files);
-    row.textContent = '';
-    const total = files.reduce((s, f) => s + f.size, 0);
-    const info = document.createElement('div'); info.className = 'd'; info.textContent = files.length + '개 파일 · ' + (total / 1048576).toFixed(1) + ' MB';
-    row.parentNode.insertBefore(info, row);
-    const sh = document.createElement('button'); sh.textContent = '공유창 열기';
-    sh.addEventListener('click', () => shareFiles(id, info));
-    const dl = document.createElement('button'); dl.textContent = '다운로드';
-    dl.addEventListener('click', () => downloadFiles(files, info));
-    row.append(sh, dl);
+  function editInfo(m, li, row) {
+    const i = Exporter.info(m);
+    const box = el('div', 'edit');
+    const mk = (label, val) => { const lb = el('label', '', label); const inp = el('input'); inp.type = 'text'; inp.value = val; lb.appendChild(inp); box.appendChild(lb); return inp; };
+    const pl = mk('장소', i.place), dr = mk('드라이버', i.driver), me = mk('메모', i.memo);
+    const b1 = el('button', '', '저장'), b2 = el('button', 'sub', '취소');
+    b1.addEventListener('click', async () => {
+      const fresh = await Store.getSession(m.id);
+      fresh.info = { place: pl.value.trim(), driver: dr.value.trim(), memo: me.value.trim() };
+      await Store.putMeta(fresh); prepared.delete(m.id); refreshSessions();
+    });
+    b2.addEventListener('click', () => refreshSessions());
+    const r2 = el('div', 'row'); r2.append(b1, b2); box.appendChild(r2);
+    li.replaceChild(box, row);
   }
 
-  async function shareFiles(id, info) {
-    const files = prepared.get(id);
-    if (!files) return;
+  async function prepareExport(id, row) {
+    row.textContent = '파일 만드는 중…';
+    let b, zip;
+    try { b = await Exporter.bundle(id); zip = await Exporter.toZip(b); } catch (e) { row.textContent = '내보내기 실패: ' + (e && e.message || e); return; }
+    prepared.set(id, { b, zip });
+    row.textContent = '';
+    const raw = b.files.reduce((s, f) => s + f.blob.size, 0);
+    const info = el('div', 'd', zip.name + ' · ' + (zip.size / 1048576).toFixed(1) + ' MB' + (zip.size < raw ? ' (압축 전 ' + (raw / 1048576).toFixed(1) + ' MB)' : ''));
+    row.parentNode.insertBefore(info, row);
+    const sh = el('button', '', '공유창 열기 (ZIP)'); sh.addEventListener('click', () => shareFiles([zip], info));
+    const dl = el('button', '', '다운로드 (ZIP)'); dl.addEventListener('click', () => downloadFiles([zip], info));
+    const lo = el('button', 'sub', '낱개 파일로 공유'); lo.addEventListener('click', () => shareFiles(Exporter.toLoose(b), info));
+    row.append(sh, dl, lo);
+  }
+
+  // 공유에는 파일만 넘긴다(title·text를 주면 iOS가 쓸모없는 .txt 파일을 따로 저장한다)
+  async function shareFiles(files, info) {
     if (navigator.canShare && navigator.canShare({ files })) {
-      try { await navigator.share({ files, title: '주행 기록 ' + id }); info.textContent = '공유창을 열었습니다.'; return; }
+      try { await navigator.share({ files }); info.textContent = '공유창을 열었습니다.'; return; }
       catch (e) {
         if (e && e.name === 'AbortError') { info.textContent = '공유를 취소했습니다.'; return; }
         info.textContent = '공유창을 못 열어 다운로드로 대신합니다. (' + (e && e.name) + ')';
@@ -502,58 +578,6 @@
       setTimeout(() => URL.revokeObjectURL(url), 30000);
     }
     info.textContent = '다운로드를 요청했습니다(' + files.length + '개). 브라우저의 다운로드 허용을 확인하세요.';
-  }
-
-  // ---------- CSV 만들기 ----------
-  const rnd = (v, d) => { if (v !== v) return ''; const k = 10 ** d; return String(Math.round(v * k) / k); };
-
-  async function buildFiles(id) {
-    const m = await Store.getSession(id);
-    if (!m) throw new Error('기록을 찾지 못했습니다');
-    const origin = m.time_origin_ms;
-    const gpsParts = ['t_recv_perf_ms,t_recv_epoch_ms,t_gps_epoch_ms,lat_deg,lon_deg,acc_m,speed_mps,heading_deg,alt_m,alt_acc_m,gap_before_ms\n'];
-    const motParts = ['t_recv_perf_ms,t_recv_epoch_ms,t_event_ms,ax_incl_g_mps2,ay_incl_g_mps2,az_incl_g_mps2,ax_mps2,ay_mps2,az_mps2,gyro_alpha_dps,gyro_beta_dps,gyro_gamma_dps,interval_ms,gap_before_ms\n'];
-    let nGps = 0, nMot = 0, prevG = null, prevM = null;
-    await Store.eachChunk(id, 'gps', c => {
-      const A = c.data, n = A.length / GPS_COLS; let s = '';
-      for (let i = 0; i < n; i++) {
-        const o = i * GPS_COLS, tr = A[o];
-        const gap = prevG != null && tr - prevG > (m.gap_thresholds_ms || GAP_MS).gps ? Math.round(tr - prevG) : '';
-        prevG = tr;
-        s += rnd(tr, 3) + ',' + rnd(origin + tr, 3) + ',' + rnd(A[o + 1], 0) + ',' + rnd(A[o + 2], 8) + ',' + rnd(A[o + 3], 8) + ',' + rnd(A[o + 4], 2) + ','
-          + rnd(A[o + 5], 3) + ',' + rnd(A[o + 6], 2) + ',' + rnd(A[o + 7], 2) + ',' + rnd(A[o + 8], 2) + ',' + gap + '\n';
-      }
-      nGps += n; gpsParts.push(s);
-    });
-    await Store.eachChunk(id, 'motion', c => {
-      const A = c.data, n = A.length / MOT_COLS; let s = '';
-      for (let i = 0; i < n; i++) {
-        const o = i * MOT_COLS, tr = A[o];
-        const gap = prevM != null && tr - prevM > (m.gap_thresholds_ms || GAP_MS).motion ? Math.round(tr - prevM) : '';
-        prevM = tr;
-        s += rnd(tr, 3) + ',' + rnd(origin + tr, 3) + ',' + rnd(A[o + 1], 3) + ',' + rnd(A[o + 2], 5) + ',' + rnd(A[o + 3], 5) + ',' + rnd(A[o + 4], 5) + ','
-          + rnd(A[o + 5], 5) + ',' + rnd(A[o + 6], 5) + ',' + rnd(A[o + 7], 5) + ',' + rnd(A[o + 8], 4) + ',' + rnd(A[o + 9], 4) + ',' + rnd(A[o + 10], 4) + ','
-          + rnd(A[o + 11], 3) + ',' + gap + '\n';
-      }
-      nMot += n; motParts.push(s);
-    });
-    // 랩
-    const bestByGate = {};
-    for (const l of (m.laps || [])) if (!l.suspect && (!bestByGate[l.gate_no] || l.ms < bestByGate[l.gate_no].ms)) bestByGate[l.gate_no] = l;
-    let laps = 'gate_no,lap_no,start_gps_epoch_ms,end_gps_epoch_ms,lap_time_s,suspect_gap_inside,is_best\n';
-    for (const l of (m.laps || [])) laps += [l.gate_no, l.n, rnd(l.t_start, 3), rnd(l.t_end, 3), rnd(l.ms / 1000, 3), l.suspect ? 1 : 0, bestByGate[l.gate_no] === l ? 1 : 0].join(',') + '\n';
-
-    const out = Object.assign({}, m, {
-      exported_iso: new Date().toISOString(), export_rows: { gps: nGps, motion: nMot },
-      columns: { gps_csv: gpsParts[0].trim().split(','), motion_csv: motParts[0].trim().split(','), laps_csv: laps.split('\n')[0].split(',') },
-    });
-    const mk = (suffix, parts, type) => new File(parts, id + suffix, { type });
-    return [
-      mk('_gps.csv', gpsParts, 'text/csv'),
-      mk('_motion.csv', motParts, 'text/csv'),
-      mk('_laps.csv', [laps], 'text/csv'),
-      mk('_meta.json', [JSON.stringify(out, null, 2)], 'application/json'),
-    ];
   }
 
   // ---------- 이어서: 중간에 끊긴 기록 표시 ----------
@@ -586,19 +610,36 @@
     btn.addEventListener('keyup', cancel);
   }
 
+  // ---------- 새 버전 안내(기록 중에는 띄우지 않는다) ----------
+  let updateReady = false;
+  function showUpdate() { $('updateBar').hidden = !(updateReady && !(S && S.rec)); }
+  function setupUpdates() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      reg.addEventListener('updatefound', () => {
+        const w = reg.installing; if (!w) return;
+        w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) { updateReady = true; showUpdate(); } });
+      });
+      reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+    }).catch(() => {});
+  }
+
   // ---------- 시작 ----------
   function init() {
     $('ver').textContent = 'v' + VERSION;
-    bindSettings();
+    bindSettings(); bindInfo();
+    $('homeHint').hidden = !!(navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches));
     $('btnStart').addEventListener('click', startRecording);
     $('btnGate').addEventListener('click', setGate);
     $('btnBase').addEventListener('click', recordBaseline);
     setupHold();
     document.addEventListener('contextmenu', e => { if (e.target.closest && e.target.closest('.btn')) e.preventDefault(); });
-    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+    setupUpdates();
+    $('btnUpdate').addEventListener('click', () => location.reload());
     markInterrupted().then(refreshSessions).catch(e => warn('save', '저장소를 열지 못했습니다: ' + (e && e.message || e)));
     renderAll();
-    window.__app = { get S() { return S; }, buildFiles };   // 시험용: 상태를 들여다보고 내보내기 파일을 만들어 보기만 한다
+    window.__app = { get S() { return S; }, bundle: id => Exporter.bundle(id), exportZip: async id => Exporter.toZip(await Exporter.bundle(id)), exportLoose: async id => Exporter.toLoose(await Exporter.bundle(id)) };   // 시험용: 상태를 들여다보고 내보내기 파일을 만들어 보기만 한다
   }
   init();
 })();
